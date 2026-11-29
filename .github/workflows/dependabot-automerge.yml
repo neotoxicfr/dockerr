@@ -1,12 +1,12 @@
 name: Auto-merge
 
-# Pull requests to dev merge by themselves once every required check
-# passes, whatever the kind of update:
-# - Dependabot ones on the checks alone (CodeRabbit ignores them);
-# - the maintainer's ones only after CodeRabbit has really reviewed the
-#   head commit. After a skipped, rate-limited or failed review the pull
-#   request stays open, with one comment, until someone asks again.
-# A failing check leaves the pull request open.
+# Pull requests to dev merge by themselves once every required check passes,
+# on the CI alone: Dependabot's and the maintainer's. A pull request from a
+# fork, or from anyone else, is left for a person. A failing check leaves the
+# pull request open.
+#
+# The merge is bound to the head commit the job started for: a new push
+# cancels this run (same concurrency group) and starts one for its own commit.
 #
 # Dependabot security updates always target main: they are moved to dev,
 # never merged into main.
@@ -17,17 +17,18 @@ name: Auto-merge
 on:
   pull_request:
     branches: [dev, main]
-  check_run:
-    types: [completed]
 
 permissions:
   contents: read
 
 jobs:
-  bot:
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+  merge:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == 'dependabot[bot]' ||
+       github.event.pull_request.user.login == github.repository_owner)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     concurrency:
       group: automerge-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -39,93 +40,44 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      AUTHOR: ${{ github.event.pull_request.user.login }}
     steps:
       - name: Move a security update to dev
-        if: github.base_ref == 'main'
+        if: github.base_ref == 'main' && github.event.pull_request.user.login == 'dependabot[bot]'
         run: |
           gh pr edit "$PR" --base dev
           gh workflow run ci.yml --ref "$HEAD_REF"
 
       - name: Merge when green, then publish
         run: |
-          gh pr merge "$PR" --auto --squash
-          for _ in $(seq 1 110); do
-            sleep 30
-            case "$(gh pr view "$PR" --json state --jq .state || true)" in
-              MERGED) gh workflow run docker-publish.yml --ref dev; exit 0 ;;
-              CLOSED) exit 0 ;;
-            esac
-            failed=$(gh pr checks "$PR" --required --json bucket \
-              --jq 'any(.[]; .bucket == "fail")' || true)
-            if [ "$failed" = true ]; then exit 0; fi
-          done
-
-  merge:
-    if: >-
-      github.event_name == 'check_run' &&
-      github.event.check_run.app.slug == 'coderabbitai' &&
-      github.event.check_run.pull_requests[0] != null
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    concurrency:
-      group: automerge-${{ github.event.check_run.pull_requests[0].number }}
-      cancel-in-progress: true
-    permissions:
-      actions: write
-      contents: write
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.check_run.pull_requests[0].number }}
-      SHA: ${{ github.event.check_run.head_sha }}
-      CONCLUSION: ${{ github.event.check_run.conclusion }}
-      SUMMARY: ${{ github.event.check_run.output.summary }}
-      OWNER: ${{ github.repository_owner }}
-    steps:
-      - run: |
-          read -r base author head <<< "$(gh pr view "$PR" --json baseRefName,author,headRefOid \
-            --jq '"\(.baseRefName) \(.author.login) \(.headRefOid)"')"
-          [ "$base" = dev ] && [ "$head" = "$SHA" ] || exit 0
-          [ "$author" = "$OWNER" ] || exit 0
-
-          if [ "$CONCLUSION" != success ] || ! grep -q 'Review completed' <<< "$SUMMARY"; then
-            # No real review of this commit: the pull request stays open.
-            # CodeRabbit ignores commands from bots, draft toggles, and carries
-            # its previous verdict forward on an empty commit, so a workflow
-            # cannot ask again: say it once, for a person to ask.
-            mark="Pas de revue CodeRabbit complète"
-            gh pr view "$PR" --json comments --jq '.comments[].body' | grep -qF "$mark" && exit 0
-            gh pr comment "$PR" --body "$mark pour ${SHA:0:7} : PR laissée ouverte."
-            exit 0
-          fi
-
-          # Merge this reviewed commit only: a later push needs its own review.
-          for _ in $(seq 1 110); do
+          # Only pull requests to dev merge; one to main is a release, by hand.
+          [ "$(gh pr view "$PR" --json baseRefName --jq .baseRefName)" = dev ] || exit 0
+          gh pr merge "$PR" --auto --squash --match-head-commit "$SHA"
+          for _ in $(seq 1 220); do
             sleep 30
             read -r state head mergeable <<< "$(gh pr view "$PR" --json state,headRefOid,mergeable \
               --jq '"\(.state) \(.headRefOid) \(.mergeable)"' || true)"
-            [ "$state" = OPEN ] && [ "$head" = "$SHA" ] || exit 0
-            # A conflict with dev waits for a rebase, and the new commit for
-            # its own review: no point in trying to merge until then.
+            case "$state" in
+              MERGED)
+                gh workflow run docker-publish.yml --ref dev
+                # Dependabot deletes its own branches.
+                if [ "$AUTHOR" != 'dependabot[bot]' ]; then
+                  gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$HEAD_REF" || true
+                fi
+                exit 0 ;;
+              CLOSED) exit 0 ;;
+            esac
+            # Pushed since: the run for that commit takes over.
+            [ "$head" = "$SHA" ] || exit 0
             if [ "$mergeable" = CONFLICTING ]; then
-              gh pr comment "$PR" --body "Conflit avec dev pour ${SHA:0:7} : PR laissée ouverte, à recaler." || true
+              mark="Conflit avec dev pour ${SHA:0:7}"
+              gh pr view "$PR" --json comments --jq '.comments[].body' | grep -qF "$mark" ||
+                gh pr comment "$PR" --body "$mark : PR laissée ouverte, à recaler." || true
               exit 0
             fi
-            checks=$(gh pr checks "$PR" --required --json bucket \
-              --jq 'if any(.[]; .bucket == "fail") then "fail"
-                    elif length > 0 and all(.[]; .bucket == "pass" or .bucket == "skipping")
-                    then "pass"
-                    else "wait" end' || true)
-            case "$checks" in
-              fail) exit 0 ;;
-              pass)
-                if gh pr merge "$PR" --squash --match-head-commit "$SHA"; then
-                  gh workflow run docker-publish.yml --ref dev
-                  branch=$(gh pr view "$PR" --json headRefName --jq .headRefName)
-                  gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$branch" || true
-                  exit 0
-                fi ;;
-            esac
+            failed=$(gh pr checks "$PR" --required --json bucket \
+              --jq 'any(.[]; .bucket == "fail")' || true)
+            if [ "$failed" = true ]; then exit 0; fi
           done
