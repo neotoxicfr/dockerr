@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/coder/websocket v1.8.16
-	github.com/compose-spec/compose-go/v2 v2.17.0
+	github.com/compose-spec/compose-go/v2 v2.18.0
 	github.com/containerd/errdefs v1.0.0
 	github.com/distribution/reference v0.6.0
 	github.com/docker/cli v29.10.2+incompatible
